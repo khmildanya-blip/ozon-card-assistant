@@ -405,16 +405,16 @@ async def category_search(request: CategorySearchRequest):
 
 @app.get("/api/health")
 async def health():
-    from rag import DB_DIR
+    from rag import CATEGORIES_FILE
 
     return {
         "status": "ok",
         "service": "ozon-card-assistant",
         "api_version": "0.2.0",
         "capabilities": [
+            "recognize-product",
             "recognize-category",
             "generate-content",
-            "upload-images",
             "search-categories",
             "get-category-attributes",
         ],
@@ -422,17 +422,9 @@ async def health():
             "recognition": bool(os.getenv("YANDEX_API_KEY") and os.getenv("YANDEX_FOLDER_ID")),
             "category_refinement": bool(os.getenv("VSEGPT_API_KEY")),
             "ozon": bool(os.getenv("OZON_CLIENT_ID") and os.getenv("OZON_API_KEY")),
-            "object_storage": bool(
-                os.getenv("S3_BUCKET_NAME")
-                and os.getenv("S3_ACCESS_KEY_ID")
-                and os.getenv("S3_SECRET_ACCESS_KEY")
-            ),
         },
         "rag": {
-            "dependencies_installed": all(
-                find_spec(name) is not None
-                for name in ("langchain_chroma", "langchain_huggingface", "sentence_transformers")
-            ),
-            "index_exists": (Path(DB_DIR) / "chroma.sqlite3").is_file(),
+            "dependencies_installed": find_spec("rapidfuzz") is not None,
+            "index_exists": CATEGORIES_FILE.is_file(),
         },
     }
