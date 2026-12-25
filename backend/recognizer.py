@@ -25,11 +25,13 @@ client = OpenAI(
 try:
     from PIL import Image
     import io
+
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
 
 MAX_IMAGE_SIZE = (1024, 1024)
+
 
 def image_to_base64(image_path):
     mime_type, _ = mimetypes.guess_type(image_path)
@@ -48,43 +50,22 @@ def image_to_base64(image_path):
         b64_data = base64.b64encode(image_file.read()).decode("utf-8")
     return f"data:{mime_type};base64,{b64_data}"
 
+
 def get_universal_prompt():
     return """Ты — умный ассистент для анализа товаров по фото.
 Твоя задача: проанализировать изображения, определить тип товара, его основной цвет и извлечь данные.
 
-ШАГ 1: Определи тип товара.
-- Если это КНИГА (видны обложка, корешок, страницы, титульный лист, аннотация), используй формат "book".
-- Если это ЛЮБОЙ ДРУГОЙ ТОВАР (кружка, техника, одежда, продукты, бытовая химия), используй формат "general".
+КРИТИЧЕСКИ ВАЖНО:
+- Сначала внимательно посмотри на изображение и определи, что на нем изображено
+- НЕ добавляй markdown-обёртки типа ```json ... ```
+- Верни ТОЛЬКО JSON, начиная с { и заканчивая }
+- НЕ копируй примеры — они только для понимания формата
+- Описывай ТОЛЬКО то, что видишь на фото
 
-ШАГ 2: Верни СТРОГО валидный JSON без markdown-обёрток.
-НЕ пиши никаких приветствий или пояснений, только JSON, начиная с { и заканчивая }.
-
-ФОРМАТ 1 (Если это КНИГА):
 {
-  "category": "book",
-  "color": "Основной цвет обложки (например, 'Красный', 'Синий с золотым', 'Черный')",
-  "title": "Название книги",
-  "rag_keyword": "1-2 слова, название товара в именительном падеже",
-  "author": "Автор (ФИО)",
-  "author_on_cover": "текст с именем автора с обложки",
-  "publisher": "Издательство",
-  "year": 1990,
-  "pages_count": 300,
-  "paper_type": "Газетная",
-  "language": "Русский",
-  "isbn": "000-000-000",
-  "cover_type": "Твердый переплет",
-  "condition": "Хорошая",
-  "raw_text": "Весь распознанный текст с фото"
-}
-
-ФОРМАТ 2 (Если это ОБЫЧНЫЙ ТОВАР):
-{
-  "category": "general",
   "color": "Основной цвет товара (например, 'Белый', 'Черный матовый', 'Разноцветный')",
   "rag_keyword": "1-2 слова, название товара в именительном падеже",
-  "ozon_description": "Продающее описание товара (5-7 предложений, с эмодзи и маркированным списком. Без слов 'на фото', 'лучший', 'скидка').",
-  "raw_text": "Текст с упаковки или самого товара"
+  "raw_text": "Текст с упаковки или самого товара, весь текст, который видишь на товаре или на упаковке"
 }
 
 Правила:
@@ -93,6 +74,7 @@ def get_universal_prompt():
 3. Если какого-то поля для книги нет (например, ISBN), ставь "0" или 0.
 4. Отвечай СРАЗУ, без длинных размышлений.
 """
+
 
 def find_json_object(text):
     """Ищем первый сбалансированный {...} перебором скобок - надёжнее regex."""
@@ -122,6 +104,7 @@ def find_json_object(text):
                 return text[start:i + 1]
     return text[start:] + "}"
 
+
 def normalize_keys(data):
     """Режем пробелы из ключей: 'category ' -> 'category'."""
     if not isinstance(data, dict):
@@ -131,6 +114,7 @@ def normalize_keys(data):
         key = k.strip() if isinstance(k, str) else k
         out[key] = v
     return out
+
 
 def extract_result(response):
     """Достаём текст из content, при пустом content пробуем reasoning_content."""
@@ -142,6 +126,7 @@ def extract_result(response):
             print("content пуст, извлекаю JSON из reasoning_content")
     return text
 
+
 def clean_markdown(text):
     t = text.strip()
     if t.startswith("```json"):
@@ -151,6 +136,7 @@ def clean_markdown(text):
     if t.endswith("```"):
         t = t[:-3]
     return t.strip()
+
 
 def call_model(content, max_tokens, disable_thinking):
     kwargs = dict(
@@ -162,6 +148,7 @@ def call_model(content, max_tokens, disable_thinking):
     if disable_thinking:
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
     return client.chat.completions.create(**kwargs)
+
 
 def analyze_product(image_paths):
     content = [{"type": "text", "text": get_universal_prompt()}]
@@ -176,7 +163,7 @@ def analyze_product(image_paths):
         raise ValueError("Не удалось добавить ни одного изображения для анализа.")
 
     attempts = [
-        {"disable_thinking": True,  "max_tokens": 8000},
+        {"disable_thinking": True, "max_tokens": 8000},
         {"disable_thinking": False, "max_tokens": 8000},
         {"disable_thinking": False, "max_tokens": 16000},
     ]
@@ -215,6 +202,7 @@ def analyze_product(image_paths):
 
     raise ValueError(f"Все попытки исчерпаны. Последняя ошибка:\n{last_error}")
 
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         images_to_analyze = sys.argv[1:]
@@ -233,32 +221,8 @@ if __name__ == "__main__":
 
     try:
         result = analyze_product(existing_images)
-        category = result.get("category")
-        
-        if category == "book":
-            print("ОПРЕДЕЛЕНО: КНИГА")
-            print("-" * 40)
-            print("Название:", result.get("title"))
-            print("Ключевое слово (RAG):", result.get("rag_keyword"))
-            print("Автор:", result.get("author"))
-            print("Автор на обложке:", result.get("author_on_cover"))
-            print("Издательство:", result.get("publisher"))
-            print("Год:", result.get("year"))
-            print("Тип бумаги:", result.get("paper_type"))
-            print(f"Цвет: {result.get('color', 'Не определен')}")
-            print("Язык:", result.get("language"))
-            print("ISBN:", result.get("isbn"))
-            print("Переплет:", result.get("cover_type"))
-            print("Сохранность:", result.get("condition"))
-        else:
-            print("ОПРЕДЕЛЕНО: ОБЫЧНЫЙ ТОВАР")
-            print("-" * 40)
-            print("Ключевое слово (RAG):", result.get("rag_keyword"))
-            print(f"\nЦвет: {result.get('color', 'Не определен')}")
-            print("\nОписание для Ozon:")
-            print(result.get("ozon_description"))
-
-        print("\n" + "=" * 50)
+        print("Ключевое слово (RAG):", result.get("rag_keyword"))
+        print(f"\nЦвет: {result.get('color', 'Не определен')}")
         print("Распознанный текст (raw_text):")
         print(result.get("raw_text", "Текст не найден"))
     except Exception as e:
