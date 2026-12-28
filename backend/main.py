@@ -10,7 +10,7 @@ from typing import Any, List, Optional
 import boto3
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
@@ -18,6 +18,9 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from category_search import search_categories
+import logging
+
+logger = logging.getLogger(__name__)
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -355,24 +358,66 @@ async def upload_images(
     return {"status": "success", "files": uploaded_files}
 
 
+
 async def ozon_request(method: str, payload: dict):
     headers = {
         "Client-Id": os.getenv("OZON_CLIENT_ID", ""),
         "Api-Key": os.getenv("OZON_API_KEY", ""),
     }
+
     if not all(headers.values()):
-        raise HTTPException(503, "Задайте OZON_CLIENT_ID и OZON_API_KEY на backend")
+        raise HTTPException(
+            503,
+            "Задайте OZON_CLIENT_ID и OZON_API_KEY на backend"
+        )
+
+    url = f"https://api-seller.ozon.ru/v1/description-category/{method}"
+
     try:
         async with httpx.AsyncClient(timeout=40) as client:
             response = await client.post(
-                f"https://api-seller.ozon.ru/v1/description-category/{method}",
+                url,
                 headers=headers,
                 json=payload,
             )
+
         response.raise_for_status()
+
         return response.json()
-    except (httpx.HTTPError, ValueError):
-        raise HTTPException(502, "Не удалось получить данные Ozon. Повторите запрос позже.")
+
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "OZON API ERROR | method=%s | status=%s | payload=%s | response=%s",
+            method,
+            exc.response.status_code,
+            payload,
+            exc.response.text[:3000],
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "Ошибка ответа Ozon API",
+                "ozon_status": exc.response.status_code,
+                "ozon_response": exc.response.text[:3000],
+            }
+        )
+
+    except httpx.RequestError as exc:
+        logger.exception("OZON CONNECTION ERROR: %s", str(exc))
+
+        raise HTTPException(
+            status_code=502,
+            detail="Не удалось подключиться к Ozon API"
+        )
+
+    except ValueError as exc:
+        logger.exception("OZON JSON ERROR: %s", str(exc))
+
+        raise HTTPException(
+            status_code=502,
+            detail="Ozon вернул некорректный JSON"
+        )
 
 
 @app.post("/api/get-category-attributes")
@@ -415,12 +460,14 @@ async def health():
             "recognize-product",
             "recognize-category",
             "generate-content",
+            "generate-card",
             "search-categories",
             "get-category-attributes",
         ],
         "configuration": {
             "recognition": bool(os.getenv("YANDEX_API_KEY") and os.getenv("YANDEX_FOLDER_ID")),
             "category_refinement": bool(os.getenv("VSEGPT_API_KEY")),
+            "card_generation": bool(os.getenv("VSEGPT_API_KEY")),
             "ozon": bool(os.getenv("OZON_CLIENT_ID") and os.getenv("OZON_API_KEY")),
         },
         "rag": {
@@ -428,3 +475,95 @@ async def health():
             "index_exists": CATEGORIES_FILE.is_file(),
         },
     }
+
+
+@app.post("/api/generate-card")
+async def generate_card_endpoint(
+    files: List[UploadFile] = File(...),
+    product_name: Optional[str] = Form(default=None),
+    description_category_id: Optional[int] = Form(default=None),
+    type_id: Optional[int] = Form(default=None),
+    current_user: User = Depends(get_current_user),
+):
+    """Полный конвейер: фото -> категория -> атрибуты Ozon -> DeepSeek -> готовая карточка.
+
+    На первом этапе история прошлых карточек намеренно не используется.
+    Для ручного выбора категории передайте оба поля category_id и type_id.
+    """
+    if not files:
+        raise HTTPException(status_code=422, detail="Загрузите хотя бы одну фотографию товара")
+    if (description_category_id is None) != (type_id is None):
+        raise HTTPException(status_code=422, detail="Для ручной категории нужны оба поля: description_category_id и type_id")
+
+    suffix_by_type = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+    temp_paths = []
+    try:
+        for uploaded in files:
+            if uploaded.content_type not in suffix_by_type:
+                raise HTTPException(status_code=400, detail=f"Недопустимый формат изображения: {uploaded.filename}")
+            content = await uploaded.read(10 * 1024 * 1024 + 1)
+            if len(content) > 10 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"Файл {uploaded.filename} превышает 10 МБ")
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix_by_type[uploaded.content_type]) as tmp:
+                tmp.write(content)
+                temp_paths.append(tmp.name)
+
+        from recognizer import analyze_product
+        recognition = await run_in_threadpool(analyze_product, temp_paths)
+        keyword = (product_name or recognition.get("rag_keyword") or recognition.get("product_name") or "").strip()
+        if not keyword:
+            raise HTTPException(status_code=422, detail="Не удалось определить товар. Укажите product_name вручную.")
+
+        if description_category_id is not None:
+            category = {
+                "description_category_id": description_category_id,
+                "type_id": type_id,
+                "category_name": "Категория выбрана пользователем",
+                "source": "user",
+                "notice": "",
+            }
+        else:
+            from rag import find_ozon_category
+            category = await run_in_threadpool(find_ozon_category, keyword, 15, recognition)
+            if category.get("error"):
+                raise HTTPException(status_code=422, detail={"stage": "category", "message": category["error"]})
+            if category.get("source") != "fuzzy_llm":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "stage": "category",
+                        "message": "DeepSeek не подтвердил категорию. Проверьте VSEGPT_API_KEY/модель или выберите категорию вручную.",
+                        "candidates": category.get("candidates", []),
+                    },
+                )
+
+        from ozon_service import get_category_attributes, get_dictionary_values
+        attributes = await get_category_attributes(ozon_request, category)
+        if not attributes:
+            raise HTTPException(status_code=502, detail="Ozon вернул пустой список атрибутов для выбранной категории")
+        dictionaries = await get_dictionary_values(ozon_request, category, attributes)
+
+        from card_generator import generate_card
+        card = await run_in_threadpool(generate_card, recognition, category, attributes, dictionaries)
+
+        # Не сохраняем карточку автоматически: пользователь должен проверить результат.
+        return {
+            "status": "success",
+            "user_id": current_user.id,
+            "recognition": recognition,
+            "category": category,
+            "ozon_attributes_schema": attributes,
+            "dictionary_values_loaded": {key: len(value) for key, value in dictionaries.items()},
+            "card": card,
+            "history_used": False,
+        }
+    except HTTPException:
+        raise
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"Не удалось сгенерировать карточку: {str(error)}")
+    finally:
+        for temp_path in temp_paths:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)

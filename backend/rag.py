@@ -111,7 +111,7 @@ def retrieve_category_candidates(user_query: str, top_k: int = 15):
     return candidates
 
 
-def select_category_with_llm(user_query, candidates, api_key):
+def select_category_with_llm(user_query, candidates, api_key, product_facts=None):
     from openai import OpenAI
 
     client = OpenAI(
@@ -133,7 +133,8 @@ def select_category_with_llm(user_query, candidates, api_key):
             {
                 "role": "user",
                 "content": (
-                    f"Товар: {user_query}\n"
+                    f"Ключевой запрос: {user_query}\n"
+                    f"Дополнительные факты с фотографий: {json.dumps(product_facts or {}, ensure_ascii=False)}\n"
                     f"Кандидаты: {json.dumps(candidates, ensure_ascii=False)}"
                 ),
             },
@@ -154,9 +155,20 @@ def select_category_with_llm(user_query, candidates, api_key):
     raise ValueError("Категория отсутствует среди кандидатов")
 
 
-def find_ozon_category(user_query: str, top_k: int = 15):
+def find_ozon_category(user_query: str, top_k: int = 15, product_facts=None):
     try:
-        candidates = retrieve_category_candidates(user_query, top_k)
+        facts = product_facts or {}
+        retrieval_terms = [user_query]
+        for key in ("product_name", "product_type", "brand", "color", "material", "rag_keyword"):
+            value = facts.get(key)
+            if isinstance(value, str) and value.strip():
+                retrieval_terms.append(value.strip())
+        for key in ("visual_features", "visible_text"):
+            value = facts.get(key)
+            if isinstance(value, list):
+                retrieval_terms.extend(str(item) for item in value[:8] if item)
+        enriched_query = " ".join(retrieval_terms)
+        candidates = retrieve_category_candidates(enriched_query, top_k)
     except RagUnavailable as error:
         return {"error": str(error), "error_code": error.code}
     except Exception:
@@ -178,7 +190,7 @@ def find_ozon_category(user_query: str, top_k: int = 15):
     api_key = os.getenv("VSEGPT_API_KEY")
     if api_key:
         try:
-            selected = select_category_with_llm(user_query, candidates, api_key)
+            selected = select_category_with_llm(user_query, candidates, api_key, product_facts)
             source = "fuzzy_llm"
             notice = ""
         except Exception:
